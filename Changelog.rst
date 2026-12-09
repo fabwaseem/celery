@@ -26,6 +26,10 @@ Unreleased
   client couldn't send tasks and a worker exited with "Unrecoverable error".
   It now logs a warning and creates the tables when the database is first
   used, as before 5.5 (#11189).
+- A worker no longer restarts its consumer when only the event dispatcher's
+  connection fails. A heartbeat error on the dispatcher's connection now
+  reconnects just the dispatcher, so the task connection stays up and
+  in-flight ``acks_late`` tasks are not redelivered (#11216).
 
 
 .. _version-5.7.0:

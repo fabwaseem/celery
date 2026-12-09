@@ -26,14 +26,22 @@ def _quick_drain(connection, timeout=0.1):
 
 
 def _enable_amqheartbeats(timer, connection, rate=2.0):
+    """Check AMQP heartbeats on `connection` every ``heartbeat / rate``.
+
+    Returns a ``(heartbeat_error, entry)`` tuple: `heartbeat_error` is a
+    one-item list holding the first heartbeat failure (or :const:`None`),
+    and `entry` is the timer entry for the periodic check (or
+    :const:`None` when no check was scheduled), so the caller can cancel
+    the check again, e.g. when the connection it watches is replaced.
+    """
     heartbeat_error = [None]
 
     if not connection:
-        return heartbeat_error
+        return heartbeat_error, None
 
     heartbeat = connection.get_heartbeat_interval()  # negotiated
     if not (heartbeat and connection.supports_heartbeats):
-        return heartbeat_error
+        return heartbeat_error, None
 
     def tick(rate):
         try:
@@ -43,8 +51,23 @@ def _enable_amqheartbeats(timer, connection, rate=2.0):
             # no append here list should be fixed size=1
             heartbeat_error[0] = e
 
-    timer.call_repeatedly(heartbeat / rate, tick, (rate,))
-    return heartbeat_error
+    entry = timer.call_repeatedly(heartbeat / rate, tick, (rate,))
+    return heartbeat_error, entry
+
+
+def _restart_event_dispatcher(obj, timer, hbrate=2.0):
+    """Reconnect the event dispatcher after its connection failed.
+
+    Only the dispatcher's own connection is replaced, so the consumer
+    loop keeps running and in-flight tasks are not redelivered.
+    Returns the ``(heartbeat_error, entry)`` pair for the new
+    connection, as :func:`_enable_amqheartbeats` does.
+    """
+    obj.blueprint['Events'].restart(obj)
+    dispatcher = obj.event_dispatcher
+    if dispatcher is None:
+        return [None], None
+    return _enable_amqheartbeats(timer, dispatcher.connection, rate=hbrate)
 
 
 def _timer_entries(timer):
@@ -78,10 +101,12 @@ def asynloop(obj, connection, consumer, blueprint, hub, qos,
     if timer_entries_before is None:
         timer_entries_before = _timer_entries(hub.timer)
 
-    heartbeat_error = _enable_amqheartbeats(hub.timer, connection, rate=hbrate)
-    dispatcher_heartbeat_error = [None]
+    heartbeat_error, _ = _enable_amqheartbeats(
+        hub.timer, connection, rate=hbrate)
+    dispatcher_heartbeat_error, dispatcher_heartbeat_entry = [None], None
     if obj.event_dispatcher:
-        dispatcher_heartbeat_error = _enable_amqheartbeats(
+        (dispatcher_heartbeat_error,
+         dispatcher_heartbeat_entry) = _enable_amqheartbeats(
             hub.timer, obj.event_dispatcher.connection, rate=hbrate)
 
     consumer.on_message = on_task_received
@@ -118,7 +143,26 @@ def asynloop(obj, connection, consumer, blueprint, hub, qos,
             if heartbeat_error[0] is not None:
                 raise heartbeat_error[0]
             if dispatcher_heartbeat_error[0] is not None:
-                raise dispatcher_heartbeat_error[0]
+                # Only the dispatcher's connection is down: reconnect
+                # just the dispatcher instead of tearing down the whole
+                # consumer (which would close the healthy task connection
+                # and redeliver in-flight tasks).
+                logger.warning(
+                    'Event dispatcher heartbeat failed (%r); '
+                    'reconnecting the event dispatcher without '
+                    'restarting the consumer.',
+                    dispatcher_heartbeat_error[0],
+                )
+                if dispatcher_heartbeat_entry is not None:
+                    _cancel_timer_entries(
+                        hub.timer, {dispatcher_heartbeat_entry})
+                (dispatcher_heartbeat_error,
+                 dispatcher_heartbeat_entry) = _restart_event_dispatcher(
+                    obj, hub.timer, hbrate)
+                # the new check was registered after the snapshot below,
+                # so track it for cancellation on a later connection error.
+                if dispatcher_heartbeat_entry is not None:
+                    registered_timer_entries.add(dispatcher_heartbeat_entry)
 
             # We only update QoS when there's no more messages to read.
             # This groups together qos calls, and makes sure that remote
@@ -164,13 +208,15 @@ def synloop(obj, connection, consumer, blueprint, hub, qos,
     RUN = bootsteps.RUN
     on_task_received = obj.create_task_handler()
     perform_pending_operations = obj.perform_pending_operations
-    heartbeat_error = [None]
-    dispatcher_heartbeat_error = [None]
+    heartbeat_error, _ = [None], None
+    dispatcher_heartbeat_error, dispatcher_heartbeat_entry = [None], None
     is_green = getattr(obj.pool, 'is_green', False)
     if is_green:
-        heartbeat_error = _enable_amqheartbeats(obj.timer, connection, rate=hbrate)
+        heartbeat_error, _ = _enable_amqheartbeats(
+            obj.timer, connection, rate=hbrate)
         if obj.event_dispatcher:
-            dispatcher_heartbeat_error = _enable_amqheartbeats(
+            (dispatcher_heartbeat_error,
+             dispatcher_heartbeat_entry) = _enable_amqheartbeats(
                 obj.timer, obj.event_dispatcher.connection, rate=hbrate)
     consumer.on_message = on_task_received
     consumer.consume()
@@ -181,10 +227,24 @@ def synloop(obj, connection, consumer, blueprint, hub, qos,
         """
         Perform one iteration of the blocking event loop.
         """
+        nonlocal dispatcher_heartbeat_error, dispatcher_heartbeat_entry
         if heartbeat_error[0] is not None:
             raise heartbeat_error[0]
         if dispatcher_heartbeat_error[0] is not None:
-            raise dispatcher_heartbeat_error[0]
+            # Only the dispatcher's connection is down: reconnect just
+            # the dispatcher instead of tearing down the whole consumer
+            # (which would close the healthy task connection and
+            # redeliver in-flight tasks).
+            logger.warning(
+                'Event dispatcher heartbeat failed (%r); reconnecting '
+                'the event dispatcher without restarting the consumer.',
+                dispatcher_heartbeat_error[0],
+            )
+            if dispatcher_heartbeat_entry is not None:
+                _cancel_timer_entries(obj.timer, {dispatcher_heartbeat_entry})
+            (dispatcher_heartbeat_error,
+             dispatcher_heartbeat_entry) = _restart_event_dispatcher(
+                obj, obj.timer, hbrate)
         if qos.prev != qos.value:
             qos.update()
         try:

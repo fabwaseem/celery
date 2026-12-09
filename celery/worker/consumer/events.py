@@ -32,6 +32,16 @@ class Events(bootsteps.StartStopStep):
         c.event_dispatcher = None
         super().__init__(c, **kwargs)
 
+    def restart(self, c):
+        """Reconnect the event dispatcher on a fresh connection.
+
+        Used when only the dispatcher's connection has failed: the
+        dispatcher is re-created (carrying over any buffered events)
+        while the task connection, and the consumer loop around it,
+        keep running.
+        """
+        self.start(c)
+
     def start(self, c):
         # flush events sent while connection was down.
         prev = self._close(c)

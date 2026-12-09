@@ -1,7 +1,7 @@
 import errno
 import socket
 from queue import Empty
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from kombu.asynchronous import ERR, READ, WRITE, Hub
@@ -468,6 +468,10 @@ class test_asynloop:
             asynloop(*x.args)
 
     def test_dispatcher_heartbeat_error(self):
+        # A dispatcher-only heartbeat failure must reconnect just the
+        # dispatcher instead of raising out of the consumer loop (which
+        # would close the healthy task connection and redeliver
+        # in-flight tasks).
         x = X(self.app, heartbeat=10)
         x.obj.event_dispatcher = Mock(name='event_dispatcher')
         dispatcher_connection = x.obj.event_dispatcher.connection
@@ -475,13 +479,33 @@ class test_asynloop:
         dispatcher_connection.heartbeat_check = Mock(
             side_effect=RuntimeError('Dispatcher heartbeat error')
         )
+        entry = Mock(name='dispatcher heartbeat entry')
 
         def call_repeatedly(rate, fn, args):
             fn(*args)
+            return entry
 
         x.hub.timer.call_repeatedly = call_repeatedly
-        with pytest.raises(RuntimeError):
-            asynloop(*x.args)
+
+        new_dispatcher = Mock(name='event_dispatcher_new')
+        new_dispatcher.connection.get_heartbeat_interval.return_value = 20
+        new_dispatcher.connection.heartbeat_check = Mock()
+
+        events_step = Mock(name='Events')
+        x.obj.blueprint = MagicMock(name='obj.blueprint')
+        x.obj.blueprint.__getitem__.return_value = events_step
+
+        def restart(consumer):
+            x.obj.event_dispatcher = new_dispatcher
+        events_step.restart.side_effect = restart
+        x.hub.on_tick.add(x.closer(mod=2))
+
+        asynloop(*x.args)
+
+        events_step.restart.assert_called_once_with(x.obj)
+        assert x.obj.event_dispatcher is new_dispatcher
+        # the periodic check on the dead connection is cancelled.
+        x.hub.timer.cancel.assert_called_once_with(entry)
 
     def test_no_heartbeat_support(self):
         x = X(self.app)
@@ -790,6 +814,10 @@ class test_synloop:
         x.obj.event_dispatcher.connection.drain_events.assert_called_once_with(timeout=0.001)
 
     def test_dispatcher_heartbeat_error(self):
+        # A dispatcher-only heartbeat failure must reconnect just the
+        # dispatcher instead of raising out of the consumer loop (which
+        # would close the healthy task connection and redeliver
+        # in-flight tasks).
         x = X(self.app, heartbeat=10)
         x.obj.pool.is_green = True
         x.obj.event_dispatcher = Mock(name='event_dispatcher')
@@ -804,8 +832,27 @@ class test_synloop:
             fn(*args)
 
         x.obj.timer.call_repeatedly = call_repeatedly
-        with pytest.raises(RuntimeError):
-            synloop(*x.args)
+
+        new_dispatcher = Mock(name='event_dispatcher_new')
+        new_dispatcher.connection.get_heartbeat_interval.return_value = 20
+        new_dispatcher.connection.heartbeat_check = Mock()
+
+        events_step = Mock(name='Events')
+        x.obj.blueprint = MagicMock(name='obj.blueprint')
+        x.obj.blueprint.__getitem__.return_value = events_step
+
+        def restart(consumer):
+            x.obj.event_dispatcher = new_dispatcher
+        events_step.restart.side_effect = restart
+
+        def drain_events(timeout):
+            x.blueprint.state = CLOSE
+        x.connection.drain_events.side_effect = drain_events
+
+        synloop(*x.args)
+
+        events_step.restart.assert_called_once_with(x.obj)
+        assert x.obj.event_dispatcher is new_dispatcher
 
     def test_dispatcher_drain_error_when_running(self):
         x = X(self.app, heartbeat=10)
